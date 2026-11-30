@@ -94,9 +94,9 @@ deploy/deploy.sh stop
 deploy/deploy.sh start
 ```
 
-Release update procedure: update the release files, review the included migrations, back up PostgreSQL, then run `deploy/deploy.sh start`. Existing `.env` and `config.yaml` files under `~/ghcp_proxy` are preserved.
+Release update procedure: update the release files, review the included migrations, back up PostgreSQL, then run `deploy/deploy.sh start`. When the release changes the schema, `start` refuses to migrate while the previous Gateway/Admin/Worker are running: drain requests and run `deploy/deploy.sh stop` first (see [release and migration](docs/operations.en.md#release-and-migration)). Existing `.env` and `config.yaml` files under `~/ghcp_proxy` are preserved; `start` never generates new secrets when PostgreSQL data exists but `.env` is missing or incomplete.
 
-Reset permanently deletes PostgreSQL and Redis runtime data. It aborts without deleting either directory if `docker compose down` cannot stop the stack:
+Reset permanently deletes PostgreSQL and Redis runtime data. It aborts without deleting either directory if `docker compose down` cannot stop the stack, or if it cannot prove it owns them (missing `.env`, identical or nested directories, or a missing `.ghcp-pool-proxy-data` marker, which `start` writes; run `start` once on a legacy install):
 
 ```bash
 GHCP_RESET_CONFIRM=reset deploy/deploy.sh reset

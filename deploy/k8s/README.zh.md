@@ -76,7 +76,9 @@ RELEASE_MANIFEST=/secure/path/release-manifest.env \
   deploy/k8s/apply.sh staging
 ```
 
-Kustomize 源码保留易读的 `*-latest` tag。`apply.sh` 会先验证 release manifest schema 与仓库 migration target 一致，再把四个渲染后的 application/migration image 替换为 manifest digest 后 apply。production、staging 和 test 都使用这一流程；test 的数据服务 image 固定为 `postgres:16-alpine` 和 `redis:7-alpine`。production 的 `registry.invalid` 占位是 release manifest 的输入，不再需要人工修改文件。
+所有 overlay（production、staging、test）都渲染相同的 `registry.invalid/ghcp-pool-proxy/<role>:replace-me` 占位；它们是 release manifest 的输入，不需要人工修改文件。`apply.sh` 会先验证 release manifest schema 与仓库 migration target 一致，再把每个角色的占位替换为 manifest 中该角色的 `repository@sha256:...`，因此任意 `RELEASE_IMAGE_REPOSITORY` 都适用于三种环境；仍有未解析占位或非 digest 镜像时失败。test 的数据服务 image 固定为 `postgres:16-alpine` 和 `redis:7-alpine`。migration manifest 只管理 Job 所需的 NetworkPolicy（`default-deny`、`allow-dns-egress`、`allow-migration-egress`）；应用 egress 与 ingress 策略只来自应用 manifest，因此重新部署不会重置其已解析的端口（例如 Azure Managed Redis 的 `10000`）。
+
+替换 migration Job 之前，若任一 Gateway/Admin/Worker/org-sync Deployment 仍有副本，且 Namespace 注解 `ghcp-pool-proxy.io/schema-version` 缺失或与发布 schema 不同，`apply.sh` 拒绝继续；请排空并把写入方缩容到零，或在自行排空后设置 `GHCP_DRAIN_CONFIRM=drained`。该注解在每次成功 rollout 后写入。`apply.sh` 还会把 `ghcp-pool-proxy.io/runtime-secret-revision`（即 `ghcp-runtime-secrets` 的 `resourceVersion`，绝不含任何值）写入每个应用 Pod 模板，因此即使 release 未变，轮换该 Secret 也会触发 Deployment 滚动。
 
 ## 中心化 Secret 来源
 

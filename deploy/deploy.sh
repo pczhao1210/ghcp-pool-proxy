@@ -708,6 +708,7 @@ validate_generated_config_values() {
   config_integer_value USAGE_HOURLY_RETENTION_DAYS 90 >/dev/null
   config_integer_value USAGE_DAILY_RETENTION_MONTHS 13 >/dev/null
   config_integer_value USAGE_PARTITION_AHEAD_DAYS 7 >/dev/null
+  config_integer_value PROVIDER_ATTEMPT_RETENTION_DAYS 0 >/dev/null
   config_integer_value HEALTH_TOKEN_PROBE_CONCURRENCY 5 >/dev/null
   config_integer_value HEALTH_TOKEN_PROBE_STARTS_PER_SECOND 2 >/dev/null
   config_integer_value HEALTH_UPSTREAM_PROBE_CONCURRENCY 2 >/dev/null
@@ -811,6 +812,8 @@ maintenance:
   daily_retention_months: $(config_integer_value USAGE_DAILY_RETENTION_MONTHS 13)
   # Number of future raw-ledger daily partitions created by Worker.
   partition_ahead_days: $(config_integer_value USAGE_PARTITION_AHEAD_DAYS 7)
+  # Opt-in provider attempt pruning; 0 keeps rows, otherwise 7-3650 days.
+  provider_attempt_retention_days: $(config_integer_value PROVIDER_ATTEMPT_RETENTION_DAYS 0)
 
 logging:
   # debug, info, warn, or error.
@@ -834,6 +837,57 @@ EOF
 
 prepare_directories() {
   mkdir -p "$DATA_DIR" "$POSTGRES_DATA_DIR" "$REDIS_DATA_DIR" "$LOG_DIR" "$RUN_DIR"
+}
+
+# reset may only delete directories this script has recorded as its own data.
+DATA_DIR_MARKER=".ghcp-pool-proxy-data"
+
+write_data_dir_marker() {
+  printf '%s\n' "ghcp-pool-proxy-data-dir=1" \
+    "postgres=$(realpath -m -- "$POSTGRES_DATA_DIR")" \
+    "redis=$(realpath -m -- "$REDIS_DATA_DIR")" > "$DATA_DIR/$DATA_DIR_MARKER"
+}
+
+path_is_within() {
+  [[ "$2" == "/" || "$1" == "$2" || "$1" == "$2/"* ]]
+}
+
+assert_reset_targets_safe() {
+  local postgres redis dir protected marker="$DATA_DIR/$DATA_DIR_MARKER"
+  postgres="$(realpath -m -- "$POSTGRES_DATA_DIR")"
+  redis="$(realpath -m -- "$REDIS_DATA_DIR")"
+  if path_is_within "$postgres" "$redis" || path_is_within "$redis" "$postgres"; then
+    die "refusing reset: the PostgreSQL and Redis data directories are identical or nested"
+  fi
+  for dir in "$postgres" "$redis"; do
+    for protected in "$DATA_DIR" "$ENV_FILE" "$APP_CONFIG_FILE" "$LOG_DIR" "$RUN_DIR" "$COMPOSE_FILE" "${HOME:-/}"; do
+      if path_is_within "$(realpath -m -- "$protected")" "$dir"; then
+        die "refusing reset: $dir would also delete $protected"
+      fi
+    done
+  done
+  [[ -f "$marker" ]] || die "refusing reset: $marker is missing, so $DATA_DIR is not proven to be a managed data directory. Run '$SCRIPT_PATH --start' once to record it, then retry."
+  grep -Fxq "postgres=$postgres" "$marker" && grep -Fxq "redis=$redis" "$marker" ||
+    die "refusing reset: configured data directories differ from those recorded in $marker"
+}
+
+assert_container_mounts_match() {
+  local service destination expected id source
+  for service in postgres redis; do
+    case "$service" in
+      postgres) destination=/var/lib/postgresql/data; expected="$(realpath -m -- "$POSTGRES_DATA_DIR")" ;;
+      redis) destination=/data; expected="$(realpath -m -- "$REDIS_DATA_DIR")" ;;
+    esac
+    local ids
+    ids="$(compose ps -aq "$service")" || die "cannot list the $service container; persistent data was not deleted"
+    while IFS= read -r id; do
+      [[ -n "$id" ]] || continue
+      source="$(docker_cli inspect --format "{{range .Mounts}}{{if eq .Destination \"$destination\"}}{{.Source}}{{end}}{{end}}" "$id")" ||
+        die "cannot inspect the $service container; persistent data was not deleted"
+      [[ "$(realpath -m -- "$source")" == "$expected" ]] ||
+        die "refusing reset: the $service container mounts $source, not $expected"
+    done <<<"$ids"
+  done
 }
 
 require_config_file() {
@@ -893,9 +947,30 @@ source_schema_version() {
   printf '%s\n' "$version"
 }
 
+data_dir_is_empty() {
+  local dir="$1" entry
+  [[ -d "$dir" ]] || return 0
+  # An unreadable directory cannot be proven empty.
+  entry="$(find "$dir" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" || return 1
+  [[ -z "$entry" ]]
+}
+
+# POSTGRES_PASSWORD and CREDENTIAL_MASTER_KEY are bound to existing data; new
+# values would lock the operator out of the database and its encrypted credentials.
+refuse_secrets_for_existing_data() {
+  die "PostgreSQL data already exists in $POSTGRES_DATA_DIR but $ENV_FILE does not provide $1; restore the matching .env from backup (or add the original values by hand) instead of generating new secrets"
+}
+
 write_env_file_if_missing() {
   if [[ -f "$ENV_FILE" ]]; then
     log "Using deployment environment at $ENV_FILE"
+    local missing_secrets=() secret_key
+    for secret_key in POSTGRES_PASSWORD ADMIN_TOKEN CREDENTIAL_MASTER_KEY; do
+      grep -Eq "^${secret_key}=" "$ENV_FILE" || missing_secrets+=("$secret_key")
+    done
+    if [[ "${#missing_secrets[@]}" -gt 0 ]] && ! data_dir_is_empty "$POSTGRES_DATA_DIR"; then
+      refuse_secrets_for_existing_data "${missing_secrets[*]}"
+    fi
     chmod 600 "$ENV_FILE"
     set_env_value SCHEMA_VERSION "$(source_schema_version)"
     add_env_if_missing COMPOSE_NETWORK_NAME "ghcp-proxy-net"
@@ -917,6 +992,7 @@ write_env_file_if_missing() {
     return 0
   fi
 
+  data_dir_is_empty "$POSTGRES_DATA_DIR" || refuse_secrets_for_existing_data "POSTGRES_PASSWORD, ADMIN_TOKEN and CREDENTIAL_MASTER_KEY (the file is missing)"
   log "Creating deployment environment at $ENV_FILE"
   umask 077
   cat > "$ENV_FILE" <<EOF
@@ -1128,12 +1204,43 @@ repair_schema_18_to_19_provider_attempt_default() {
   [[ "$state" == "ok" ]] || die "schema 19 provider_attempts.ledger_status default repair failed"
 }
 
+require_drained_writers_for_upgrade() {
+  local source_version="$1"
+  local target_version="$2"
+  local ids id running=0
+
+  [[ "$source_version" != "0" && "$source_version" != "$target_version" ]] || return 0
+  [[ "${GHCP_DRAIN_CONFIRM:-}" != "drained" ]] || {
+    warn "GHCP_DRAIN_CONFIRM=drained: migrating schema $source_version to $target_version without checking for live writers"
+    return 0
+  }
+  ids="$(compose ps -q gateway admin worker)" || die "cannot list running services; refusing to migrate schema $source_version to $target_version"
+  [[ -n "$ids" ]] || return 0
+  while IFS= read -r id; do
+    [[ -n "$id" ]] || continue
+    [[ "$(docker_cli inspect --format '{{.State.Running}}' "$id")" == "true" ]] && running=1
+  done <<<"$ids"
+  [[ "$running" -eq 1 ]] || return 0
+
+  cat >&2 <<EOF
+ERROR: schema $source_version -> $target_version migration refused while the previous Gateway/Admin/Worker are still running.
+Mixed-version writers are not supported. Drain first:
+  1. Stop sending new requests to the Gateway and wait for in-flight and streaming requests to finish.
+  2. Let the Worker finish pending request/usage reconciliation.
+  3. Stop the stack:  $SCRIPT_PATH --stop
+  4. Run the upgrade again:  $SCRIPT_PATH --start
+If the writers are already drained, confirm with GHCP_DRAIN_CONFIRM=drained.
+EOF
+  exit 1
+}
+
 apply_migrations_if_needed() {
   local source_version
   local target_version
 
   source_version="$(installed_schema_version)"
   target_version="$(target_schema_version)"
+  require_drained_writers_for_upgrade "$source_version" "$target_version"
   run_migration_runner
   repair_schema_18_to_19_provider_attempt_default "$source_version" "$target_version"
 }
@@ -1295,6 +1402,7 @@ start_stack() {
   load_environment
   load_release_manifest
   prepare_directories
+  write_data_dir_marker
   pull_runtime_images
   validate_pulled_release_images
   load_runtime_environment
@@ -1340,20 +1448,17 @@ stop_stack() {
 
 reset_stack() {
   [[ "${GHCP_RESET_CONFIRM:-}" == "reset" ]] || die "reset deletes PostgreSQL and Redis data. Rerun with GHCP_RESET_CONFIRM=reset to confirm."
+  [[ -f "$ENV_FILE" ]] || die "environment file not found: $ENV_FILE; refusing to reset without proof of which stack owns the data"
 
   require_common_cmds
-  if [[ -f "$ENV_FILE" ]]; then
-    load_environment
-  fi
+  load_environment
+  assert_reset_targets_safe
+  assert_container_mounts_match
   prepare_directories
   stop_log_collector
   log "Stopping VM stack before reset"
-  if [[ -f "$ENV_FILE" ]]; then
-    if ! compose down; then
-      die "failed to stop VM stack; persistent data was not deleted"
-    fi
-  fi
-
+  compose down || die "failed to stop VM stack; persistent data was not deleted"
+  [[ -z "$(compose ps -aq)" ]] || die "VM stack containers still exist after compose down; persistent data was not deleted"
   log "Deleting persistent PostgreSQL and Redis data under $DATA_DIR"
   reset_data_dir_with_container "$POSTGRES_DATA_DIR"
   reset_data_dir_with_container "$REDIS_DATA_DIR"

@@ -86,7 +86,7 @@ session_binding: client_profile_id + pool_id + lower(trim(session_id))
 - 首次绑定账号排序：低账号 `priority`、低 `risk_score`、高 pool membership `weight`、低账号 `id`。
 - 每次命中会刷新 `last_used_at` 和 `expires_at`；默认 `user_binding` 7 天不用后过期，`session_binding` 5 分钟不用后过期；pool 的 `binding_ttl_seconds` 可覆盖默认值。
 - 绑定池使用 pool 的 `binding_max_concurrency` 作为有效并发上限，默认值是 10，不修改账号原始 `max_concurrency`。
-- 已准入 binding 通过过期或 Dashboard pool 展开详情中的手动 `Release` 解除；本次新建 binding 若准入失败则回滚。
+- 已准入 binding 通过过期或 Dashboard pool 展开详情中的手动 `Release` 解除；本次新建 binding 若准入失败则回滚。Release 或回滚会为该 binding ID 在 Redis 留下 30 分钟墓碑，因此在释放之前读取过该 binding 的路由刷新无法写回其预留或 user/session 目标；这类刷新会被丢弃并基于最新状态重试。若刷新发现账号被一个 PostgreSQL 已不再列为 active 的 binding 占用，会按持有者自身 ID 清理该预留并重试一次。
 - 绑定账号不可用、seat 不可用或达到并发上限时请求失败，不会自动换到其它账号。
 - 普通 `shared` pool 会避开 active binding 占用账号。
 
@@ -198,11 +198,11 @@ Risk score 是账号级健康分，数值越高风险越高。候选过滤只接
 | `risk_score >= 90` | `quarantined` | 不再进入候选集，等待恢复或人工处理 |
 | 恢复成功 | `active` 且 risk 重置 | 重新进入候选集 |
 
-当前状态机支持 `active -> degraded` 和 `degraded -> quarantined`，不支持 `active -> quarantined` 直跳。调大单次失败分值时，要同时考虑阈值间距或更新状态机。
+状态机允许 `active -> quarantined` 直接隔离：`active` 账号单次失败后 `risk_score` 达到或超过隔离阈值（90）时，不经过 `degraded` 直接进入 `quarantined`；分值在 70–89 时进入 `degraded`，继续升高后再 `degraded -> quarantined`。
 
 ## 限流与并发
 
-Gateway 在选择账号并通过并发准入后，在 Redis 中原子检查并占用全局及账号级 RPM 窗口容量；账号拒绝不会占用全局容量。全局限流拒绝立即终止；账号级拒绝可在同一不可变 route plan 内尝试其它合格账号，并排除已拒绝账号，不跨 pool，也不重试已派发的上游调用。已有 user/session binding 在绑定账号上 fail closed；新建 binding 只有在未被并发请求接用时才允许回滚。候选耗尽时保留原限流错误；依赖故障返回 503。Provider attempt journal 继续用于派发所有权和 usage 持久化。
+Gateway 在选择账号并通过并发准入后，在 Redis 中原子检查并占用全局及账号级 RPM 窗口容量；账号拒绝不会占用全局容量。全局限流拒绝立即终止；账号级拒绝可在同一不可变 route plan 内尝试其它合格账号，并排除已拒绝账号，不跨 pool，也不重试已派发的上游调用。已有 user/session binding 在绑定账号上 fail closed；新建 binding 只有在未被并发请求接用时才允许回滚。候选耗尽时保留原限流错误；依赖故障返回 503。Redis 并发耗尽与绑定冲突和本地计数路径一样返回 429；Redis 错误或预留结果未决返回 503。粘性负载规避只是软偏好：其它候选全部准入失败后，粘性账号获得最后一次尝试（仅多一轮准入，绝不重复上游调用）。Provider attempt journal 继续用于派发所有权和 usage 持久化。
 
 代理不再提供费用或 Token 配额；费用与消费额度由 GitHub 后台管理。RPM 保护默认开启：`BUDGET_MAX_RPM_PER_ACCOUNT=60`，100 账号聚合上限为 `BUDGET_MAX_RPM_GLOBAL=6000`；任一值设为 `0` 可关闭对应 RPM 检查。RPM 使用 Redis 原子滑动窗口，窗口满时直接返回 429，不在 Gateway 内等待。Gateway 会周期性刷新 Dashboard 保存的 RPM 设置，环境变量只是启动默认值；数据库中已保存的 RPM 值仍优先。历史配额设置不再生效，也不在 Admin API 或 Dashboard 中展示。
 
@@ -210,7 +210,7 @@ Gateway 在选择账号并通过并发准入后，在 Redis 中原子检查并�
 
 Token、缓存、reasoning tokens 和 token type/count 统计继续用于监控与对账。不再执行 Token 预留、结算、退款、配额补偿或 Redis 恢复时的日配额重建。Request journal、usage outbox/ledger 和聚合仍保留；删除配额并不代表取消所有逐请求数据库写入。
 
-Redis 数据集恢复或协议切换仍是 operator 控制的维护操作：重新接流前必须排空 writer 并满足 RPM/lease 安全窗口。协调器重建 binding 状态，但不会自动等待该静默窗口，也不再重建每日 Token 计数。
+Redis 数据集恢复或协议切换仍是 operator 控制的维护操作：重新接流前必须排空 writer 并满足 RPM/lease 安全窗口。协调器从 PostgreSQL 的 active binding 重建 binding 状态，并跳过 Redis 中已有释放墓碑的 binding，避免重建期间完成的释放被撤销；但不会自动等待该静默窗口，也不再重建每日 Token 计数。
 
 派发所有权使用一分钟 PostgreSQL lease，活跃请求每 20 秒续租。有效 lease 可防止长流被过期 attempt 对账误终结；丢失所有权时取消上游调用并明确报错，不处罚账号。绑定接用标记与派发在同一事务提交。相较无绑定派发，绑定派发增加三次 PostgreSQL 往返；每个活跃 attempt 每 20 秒增加一次续租更新。Protocol-v2 亲和写入会清理过期反向索引项，并保留其余有效条目的 TTL。
 

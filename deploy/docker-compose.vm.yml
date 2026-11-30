@@ -94,6 +94,7 @@ services:
       GATEWAY_ADDR: ":8000"
       WORKER_METRICS_ADDR: ":8002"
       ADMIN_TOKEN: "${ADMIN_TOKEN:?ADMIN_TOKEN is required}"
+      ORG_SYNC_ENABLED: "${ORG_SYNC_ENABLED:-false}"
       POSTGRES_DSN: "postgres://${POSTGRES_USER:-ghcp}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-ghcp}?sslmode=disable"
       REDIS_ADDR: "redis:6379"
       BUDGET_MAX_RPM_PER_ACCOUNT: "${BUDGET_MAX_RPM_PER_ACCOUNT:-60}"

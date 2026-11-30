@@ -526,7 +526,8 @@ azure_write_parameters() {
     --arg privateEndpointSubnetMode "$PRIVATE_ENDPOINT_SUBNET_MODE" --arg privateEndpointSubnetName "${PRIVATE_ENDPOINT_SUBNET_NAME:-}" --arg privateEndpointSubnetResourceId "$PRIVATE_ENDPOINT_SUBNET_RESOURCE_ID" --arg privateEndpointSubnetPrefix "${PRIVATE_ENDPOINT_SUBNET_PREFIX:-}" \
     --arg aksMode "$AKS_MODE" --arg aksName "$AKS_NAME" --arg aksResourceId "$AKS_RESOURCE_ID" --arg aksNodeVmSize "$AKS_NODE_VM_SIZE" --arg aksSkuTier "$AKS_SKU_TIER" --argjson aksNodeCount "$AKS_NODE_COUNT" \
     --arg postgresMode "$POSTGRES_MODE" --arg postgresName "$POSTGRES_NAME" --arg postgresResourceId "$POSTGRES_RESOURCE_ID" --arg postgresDatabaseName "$POSTGRES_DATABASE_NAME" \
-    --arg postgresAdministratorLogin "$POSTGRES_ADMINISTRATOR_LOGIN" --arg postgresAdministratorPassword "$POSTGRES_ADMINISTRATOR_PASSWORD" --arg postgresSkuName "$POSTGRES_SKU_NAME" --arg postgresSkuTier "$POSTGRES_SKU_TIER" \
+    --rawfile postgresAdministratorPassword <(printf '%s' "$POSTGRES_ADMINISTRATOR_PASSWORD") \
+    --arg postgresAdministratorLogin "$POSTGRES_ADMINISTRATOR_LOGIN" --arg postgresSkuName "$POSTGRES_SKU_NAME" --arg postgresSkuTier "$POSTGRES_SKU_TIER" \
     --argjson postgresStorageSizeGB "$POSTGRES_STORAGE_SIZE_GB" --arg postgresHighAvailability "$POSTGRES_HIGH_AVAILABILITY" \
     --arg redisMode "$REDIS_MODE" --arg redisName "$REDIS_NAME" --arg redisResourceId "$REDIS_RESOURCE_ID" --arg redisSkuName "$REDIS_SKU_NAME" \
     '{
@@ -639,6 +640,7 @@ azure_prepare_infrastructure() {
 azure_prepare_kube_context() {
   if [[ -n "$KUBE_CONTEXT" ]]; then
     kube cluster-info >/dev/null || die "Kubernetes context is not reachable: $KUBE_CONTEXT"
+    azure_assert_kube_context_targets_aks
     return 0
   fi
   [[ -n "$WORK_DIR" ]] || WORK_DIR="$(mktemp -d)"
@@ -653,12 +655,28 @@ azure_prepare_kube_context() {
   kube cluster-info >/dev/null || die "AKS API is not reachable"
 }
 
+# A reachable context is not proof it is the selected cluster; Secrets are
+# written to whatever the context points at, so compare its API server host
+# with the AKS cluster before anything is applied.
+azure_assert_kube_context_targets_aks() {
+  local server host group known
+  server="$($KUBECTL config view --minify --context "$KUBE_CONTEXT" -o 'jsonpath={.clusters[0].cluster.server}')"
+  host="${server#*://}"
+  host="${host%%/*}"
+  host="${host%%:*}"
+  group="$(azure_resource_group "$AKS_RESOURCE_ID")"
+  known="$(az aks show --resource-group "$group" --name "$AKS_NAME" \
+    --query '{f:fqdn,p:privateFqdn,w:azurePortalFqdn}' -o json | jq -r '.[] | select(. != null and . != "")')"
+  [[ -n "$host" ]] && grep -Fxq -- "$host" <<<"$known" ||
+    die "Kubernetes context $KUBE_CONTEXT does not point at the selected AKS cluster $AKS_NAME"
+}
+
 azure_default_migration_dsn() {
   [[ "$POSTGRES_MODE" == "create" ]] || return 0
   local encoded_user encoded_password encoded_database
-  encoded_user="$(jq -rn --arg value "$POSTGRES_ADMINISTRATOR_LOGIN" '$value | @uri')"
-  encoded_password="$(jq -rn --arg value "$POSTGRES_ADMINISTRATOR_PASSWORD" '$value | @uri')"
-  encoded_database="$(jq -rn --arg value "$POSTGRES_DATABASE_NAME" '$value | @uri')"
+  encoded_user="$(printf '%s' "$POSTGRES_ADMINISTRATOR_LOGIN" | jq -rRs '@uri')"
+  encoded_password="$(printf '%s' "$POSTGRES_ADMINISTRATOR_PASSWORD" | jq -rRs '@uri')"
+  encoded_database="$(printf '%s' "$POSTGRES_DATABASE_NAME" | jq -rRs '@uri')"
   printf 'postgres://%s:%s@%s:5432/%s?sslmode=require\n' \
     "$encoded_user" "$encoded_password" "$POSTGRES_HOST" "$encoded_database"
 }

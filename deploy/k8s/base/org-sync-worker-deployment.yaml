@@ -17,6 +17,8 @@ spec:
       ghcp-pool-proxy.io/worker-role: org-sync
   template:
     metadata:
+      annotations:
+        ghcp-pool-proxy.io/runtime-secret-revision: unset
       labels:
         app.kubernetes.io/component: worker
         app.kubernetes.io/part-of: ghcp-pool-proxy

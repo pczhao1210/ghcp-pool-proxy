@@ -71,31 +71,14 @@ release_image_ref() {
   "$RELEASE_MANIFEST_TOOL" image-ref "$RELEASE_MANIFEST" "$1"
 }
 
-release_image_tag() {
-  "$RELEASE_MANIFEST_TOOL" image-tag "$RELEASE_MANIFEST" "$1"
-}
-
+# Every overlay renders the same per-role placeholders, so the release manifest
+# alone decides the repository and digest of each role.
 rewrite_release_images() {
-  local gateway_ref admin_ref worker_ref migration_ref
-  local gateway_tag admin_tag worker_tag migration_tag
-  gateway_ref="$(release_image_ref gateway)"
-  admin_ref="$(release_image_ref admin)"
-  worker_ref="$(release_image_ref worker)"
-  migration_ref="$(release_image_ref migration)"
-  gateway_tag="$(release_image_tag gateway)"
-  admin_tag="$(release_image_tag admin)"
-  worker_tag="$(release_image_tag worker)"
-  migration_tag="$(release_image_tag migration)"
-
-  sed \
-    -e "s|registry.invalid/ghcp-pool-proxy/gateway:replace-me|$gateway_ref|g" \
-    -e "s|registry.invalid/ghcp-pool-proxy/admin:replace-me|$admin_ref|g" \
-    -e "s|registry.invalid/ghcp-pool-proxy/worker:replace-me|$worker_ref|g" \
-    -e "s|registry.invalid/ghcp-pool-proxy/migration:replace-me|$migration_ref|g" \
-    -e "s|$gateway_tag|$gateway_ref|g" \
-    -e "s|$admin_tag|$admin_ref|g" \
-    -e "s|$worker_tag|$worker_ref|g" \
-    -e "s|$migration_tag|$migration_ref|g"
+  local role expressions=()
+  for role in gateway admin worker migration; do
+    expressions+=(-e "s|registry.invalid/ghcp-pool-proxy/$role:replace-me|$(release_image_ref "$role")|g")
+  done
+  sed "${expressions[@]}"
 }
 
 validate_release_schema() {
@@ -110,6 +93,34 @@ validate_release_schema() {
     printf 'migration manifest schema %s does not match release schema %s\n' "$actual_schema" "$expected_schema" >&2
     return 1
   }
+  TARGET_SCHEMA="$expected_schema"
+}
+
+# The schema this namespace last rolled out is recorded on the Namespace; a
+# live writer with a different or unknown schema must be drained first.
+require_drained_writers_for_upgrade() {
+  local deployment replicas running="" previous
+  for deployment in ghcp-gateway ghcp-admin ghcp-worker ghcp-org-sync-worker; do
+    replicas="$(kube -n "$NAMESPACE" get deployment "$deployment" --ignore-not-found -o 'jsonpath={.status.replicas}')"
+    [[ -z "$replicas" || "$replicas" == "0" ]] || running="$running $deployment"
+  done
+  [[ -n "$running" ]] || return 0
+  previous="$(kube get namespace "$NAMESPACE" -o 'jsonpath={.metadata.annotations.ghcp-pool-proxy\.io/schema-version}')"
+  [[ "$previous" != "$TARGET_SCHEMA" ]] || return 0
+  [[ "${GHCP_DRAIN_CONFIRM:-}" != "drained" ]] || {
+    printf 'GHCP_DRAIN_CONFIRM=drained: migrating to schema %s with live writers:%s\n' "$TARGET_SCHEMA" "$running" >&2
+    return 0
+  }
+  cat >&2 <<EOF
+Refusing to migrate to schema $TARGET_SCHEMA: the previous release (schema ${previous:-unknown}) still has live writers:$running
+Mixed-version writers are not supported. Drain first:
+  1. Stop sending new requests to the Gateway and wait for in-flight and streaming requests to finish.
+  2. Let the Worker finish pending request/usage reconciliation.
+  3. Scale the writers to zero:  kubectl -n $NAMESPACE scale deployment$running --replicas=0
+  4. Run this deployment again.
+If the writers are already drained, confirm with GHCP_DRAIN_CONFIRM=drained.
+EOF
+  return 1
 }
 
 OVERLAY_DIR="$SCRIPT_DIR/overlays/$ENVIRONMENT"
@@ -154,6 +165,18 @@ if [[ "$ENVIRONMENT" == "test" ]]; then
 fi
 kube -n "$NAMESPACE" get secret ghcp-runtime-secrets ghcp-migration-postgres-dsn >/dev/null
 
+# Pods read these Secrets once at startup. The Secret's resourceVersion changes
+# on every rotation, so stamping it on the pod templates restarts the
+# Deployments without exposing any Secret value.
+secret_revision="$(kube -n "$NAMESPACE" get secret ghcp-runtime-secrets -o 'jsonpath={.metadata.resourceVersion}')"
+[[ "$secret_revision" =~ ^[A-Za-z0-9._-]+$ ]] || {
+  printf 'could not read a usable resourceVersion from Secret ghcp-runtime-secrets\n' >&2
+  exit 1
+}
+sed "s|\\(ghcp-pool-proxy.io/runtime-secret-revision:\\) unset\$|\\1 \"$secret_revision\"|" "$APP_MANIFEST" > "$APP_MANIFEST.stamped"
+mv "$APP_MANIFEST.stamped" "$APP_MANIFEST"
+
+require_drained_writers_for_upgrade || exit 1
 kube -n "$NAMESPACE" delete job ghcp-migrate --ignore-not-found --wait=true
 kube apply -f "$MIGRATION_MANIFEST"
 if ! kube -n "$NAMESPACE" wait --for=condition=complete job/ghcp-migrate --timeout="$MIGRATION_TIMEOUT"; then
@@ -173,5 +196,7 @@ done
 for deployment in ghcp-gateway ghcp-admin ghcp-worker ghcp-org-sync-worker; do
   kube -n "$NAMESPACE" rollout status "deployment/$deployment" --timeout="$ROLLOUT_TIMEOUT"
 done
+kube annotate namespace "$NAMESPACE" "ghcp-pool-proxy.io/schema-version=$TARGET_SCHEMA" --overwrite >/dev/null ||
+  printf 'warning: could not record schema %s on namespace %s; the next upgrade will ask for a drain confirmation\n' "$TARGET_SCHEMA" "$NAMESPACE" >&2
 
 printf 'GHCP Pool Proxy %s rollout completed in namespace %s\n' "$ENVIRONMENT" "$NAMESPACE"

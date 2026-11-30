@@ -113,7 +113,7 @@ Gateway 会保留并转发 `previous_response_id`，但 Copilot 可能拒绝有�
 | Feature Flag | 开启后的作用 |
 | --- | --- |
 | `copilot_compat_anthropic_beta_enabled` | 应用已验证的 Copilot beta allowlist，包含 thinking、effort 与 tool streaming 等；完整列表与方向策略共同维护 |
-| `copilot_compat_thinking_tool_choice_enabled` | 原生 Messages 同时开启 thinking 与强制 tool choice 时，把 tool choice 改为 `auto` |
+| `copilot_compat_thinking_tool_choice_enabled` | 原生 Messages 同时开启 thinking（`thinking.type` 不是 `disabled`）与强制 tool choice 时，把 tool choice 改为 `auto` |
 | `copilot_compat_cache_control_enabled` | 保留 ephemeral cache breakpoint，同时移除不支持的子字段 |
 | `copilot_compat_vision_header_enabled` | typed 请求内容含图片时增加 `Copilot-Vision-Request: true` |
 
@@ -134,17 +134,29 @@ Gateway 会保留并转发 `previous_response_id`，但 Copilot 可能拒绝有�
 
 请求归一化与响应校验是两份不同的合同。[入口协议字段](#入口协议字段)列出的可选请求 thinking/cache 元数据可以删除，但响应中无法表达的 block 或终态仍 fail closed。尤其是 Chat 上游服务 Messages 时会省略 unsigned reasoning，而不是伪造 Anthropic thinking block。
 
+请求侧保真规则（在路由和 provider dispatch 之前执行）：
+
+- 数字保留字面量。工具 schema、回放的工具调用参数和工具输入中超过 2^53 的整数在所有路由上原样转发；只有 token 上限和 thinking budget 会被当作数值读取。
+- 顶层字段名精确匹配。仅大小写不同于已知字段的键（如 `STREAM`）按未知字段处理：被删除、进入 normalized-field 诊断，且不会覆盖精确字段。
+- 超过配置上限的请求体一律返回 `413`，无论上限在第一个 JSON 值之前还是之后触发；只有真正的尾随 JSON 才返回 `400 trailing_json`。
+- Messages 上游要求 `tool_use.input` 是 JSON 对象。回放的工具调用参数不是对象（非法 JSON、`null`、数组、字符串、数字；空串视为 `{}`）时返回 `400`，不再被改写；Chat/Responses 上游返回此类参数并要服务 Messages 客户端时，返回 `502` 协议错误。Chat 与 Responses 目标以字符串携带参数，不做此检查。
+- Chat 的字符串 `stop` 以单元素数组发给 Messages `stop_sequences`；不是字符串或字符串数组的值，以及 Messages 客户端发来的标量 `stop_sequences`，返回 `400`。
+- 带名字的 tool choice 接受 Chat（`function.name`）、Responses（`type:"function"` 加顶层 `name`）和 Messages（`tool`）。仅当 `thinking.type` 不是 `disabled` 时，原生 Messages 才把强制选择降为 `auto`。
+- Responses → Chat/Messages 路由上，每个 `function_call_output` 必须跟在同一请求中具有相同 `call_id` 的 `function_call` 之后，数组形式的 output 只能包含文本部分；孤儿 output 或图片/文件部分返回带 JSON path 的 `400`。原生 Responses 路由（含 `previous_response_id`）不受影响。
+- Chat → Responses 把 `response_format` 的 `text`、`json_object`、`json_schema`（`name`、`description`、`schema`、`strict`）映射为 `text.format`；其它形状返回 `400`。网关消费 `stream_options.include_usage` 而不转发；其它 `stream_options` 键被删除并进入诊断。
+- Messages 上游无法强制结构化输出。strict `json_schema`（Chat 的 `response_format.json_schema.strict`、Responses 的 `text.format.strict`）在派发前返回 `400` 和 `strict_json_schema_not_representable`；其它 `response_format`/`text` 形状仍被删除并进入诊断。
+
 Request validator 在路由、RPM 准入和 provider dispatch 前执行，不兼容请求返回 `400 invalid_request_error`。非流式 response validator 在 typed 上游解析后、客户端序列化前执行；不兼容时返回 `502`，且不记录 durable success。Stream validator 在每个 canonical event 进入下游 SSE writer 前执行；不兼容时写入对应入口的 stream error shape，并把 provider attempt 保留为 `outcome_unknown`。
 
 Parser 和语义门禁错误会包含转换方向、JSON path 和稳定 reason。未知可选 envelope 字段会原地删除，并把路径聚合到不参与序列化的 canonical request，避免经 raw map 到达上游；未知 union discriminator、role、缺失必填字段和核心字段类型错误仍会拒绝。仅当至少丢弃一个字段或 beta token 时，Gateway 才复用普通成功 access log 的 `logging.success_sample_rate` / `GATEWAY_SUCCESS_LOG_SAMPLE_RATE`，并按同一个服务端 request ID 得出相同的稳定采样决定。命中的请求只输出一条 `protocol_request_status` WARN，状态为 `normalized`，包含 source、target、route、聚合计数和最多 16 个去重后的路径，每条最长 160 rune；敏感路径片段替换为遮蔽标记，且不记录字段值、beta token、请求正文或凭据。没有丢弃项的请求不会进入该采样路径。
 
 ## 推理参数策略
 
-模型目录完成解析后，Gateway 按精确 `(upstream_model, upstream_api)` 查询不可变的内嵌转换 profile。[GitHub supported models 页面](https://docs.github.com/en/copilot/reference/ai-models/supported-models) 是当前 Copilot 支持名单、发布状态和官方 configurable reasoning 声明的事实源。动态 Copilot `/models` 与 `model_catalog_json` 仍决定账号实际可用性及精确 upstream ID/API；[客户端兼容矩阵](../compatibility/matrix.json) 仍决定客户端/版本合同。内嵌源码中的模型转换矩阵 不会发布模型，也不会授予客户端能力。
+模型目录完成解析后，Gateway 按精确 `(upstream_model, upstream_api)` 查询不可变的内嵌转换 profile。[GitHub supported models 页面](https://docs.github.com/en/copilot/reference/ai-models/supported-models) 是当前 Copilot 支持名单、发布状态和官方 configurable reasoning 声明的事实源。动态 Copilot `/models` 与 `model_catalog_json` 仍决定账号实际可用性及精确 upstream ID/API；[客户端兼容矩阵](../compatibility/matrix.json) 仍决定客户端/版本合同。源码内嵌的模型转换矩阵不会发布模型，也不会授予客户端能力。
 
 请求侧生成控制只在该精确 profile 声明已验证目标 wire 参数和合法档位时归一。Messages -> OpenAI 中显式 `output_config.effort` 优先；`adaptive` 请求 `xhigh`，manual budget 小于 4,000 / 小于 16,000 / 其它分别请求 `low` / `medium` / `high`。请求档位合法时原样保留；否则提升到不低于请求的最近合法档，超过模型最高档时取最高档。因此 GPT-5.5 的 `max` 降为 `xhigh`，GPT-5.6 的 `max` 保持不变。`thinking:disabled` 不注入 reasoning。Responses profile 写入 `reasoning.effort`，Chat profile 可写入 `reasoning_effort`；没有精确 profile 时两者都不注入。源 `thinking` 与 `output_config` 在 OpenAI 序列化前仍会删除并记录诊断。
 
-adaptive-thinking bridge 只有在下游入口为 `/v1/responses`、模型目录目标为 Anthropic Messages、且精确 profile 声明 `adaptive_by_default` 时才启用；当前 Sonnet 5 与临时采用 reference 配置的 Opus 5 满足条件。原生 `/v1/messages` 与 Messages -> Responses 绝不会进入该逻辑。获授权的首轮会投影 `thinking.type=adaptive`，显式 Responses effort 按模型声明档位钳位，并删除 Anthropic thinking 不接受的 `temperature`/`top_p`。工具结果续轮只有在恢复了匹配的 signed thinking 历史后才继续 adaptive；缺少历史时由 route-local policy 发送 `thinking.type=disabled`。原生 `disabled` 只有在精确 Messages profile 声明后才会被接受。
+adaptive-thinking bridge 只有在下游入口为 `/v1/responses`、模型目录目标为 Anthropic Messages、且精确 profile 声明 `adaptive_by_default` 时才启用；当前 Sonnet 5 与临时采用 reference 配置的 Opus 5 满足条件。原生 `/v1/messages` 与 Messages -> Responses 绝不会进入该逻辑。获授权的首轮会投影 `thinking.type=adaptive`，显式 Responses effort 按模型声明档位钳位，并删除 Anthropic thinking 不接受的 `temperature`/`top_p`。工具结果续轮只有在恢复了匹配的 signed thinking 历史后才继续 adaptive；缺少历史时由 route-local policy 发送 `thinking.type=disabled`。该判断只看当前轮（最后一条真实 user 消息之后的消息），因此历史中已结束的无签名工具轮不会让新的 user 请求被禁用 thinking。回放的 bridge reasoning item 关联到所在 assistant 轮（连续的 reasoning 与 assistant message item）的第一个 function call，中间夹有 assistant 文本也一样；连续的 thinking 块保持原顺序。这不扩大可恢复 signed thinking 的请求范围。原生 `disabled` 只有在精确 Messages profile 声明后才会被接受。
 
 精确模型清单、thinking/display/effort 合法值与证据来源以部署版本对应的转换矩阵为准，不在文档重复维护。仅目录成员既不建立 active conversion profile，也不授予路由资格；reference profile 不等于 Copilot 实测证据。特别是 Opus 5 当前沿用 Sonnet 5 的 reference 配置，直连 API 的组合限制无法由独立字段 schema 表达，不应宣称为已验证的 Copilot 行为。
 
@@ -182,7 +194,7 @@ logprobs, top_logprobs, service_tier, modalities, audio
 
 只有客户端使用 `max_completion_tokens` 且没有同时发送 `max_tokens` 时才保留该字段，以维持原生 Chat 的 o-series 等严格行为。跨协议 builder 使用 canonical `MaxTokens`，并确定性改名为 Responses `max_output_tokens` 或 Messages `max_tokens`。`reasoning_effort` 只按原名透传，不会转换为 Responses `reasoning` 或 Anthropic `thinking`。
 
-Chat 路由到 Copilot Responses 时，`temperature`、`top_p` 和 `stop` 由集中方向策略删除，并进入 normalized-field 诊断。可复现探针已经证明 Copilot Responses 会拒绝这些采样控制；Provider 在最终序列化时仍重复删除，作为最后防线。
+Chat 路由到 Copilot Responses 时，`temperature`、`top_p` 和 `stop` 由集中方向策略删除，并进入 normalized-field 诊断。可复现探针已经证明 Copilot Responses 会拒绝这些采样控制；Provider 在最终序列化时仍重复删除，作为最后防线。该路由上 `response_format` 不再以 Chat 字段名转发：受支持的子集写为 Responses `text.format`，`stream_options` 由网关消费。
 
 拒绝或归一化：顶层、message、content part、image URL、tool call、tool、tool choice 与 cache-control envelope 中的未知可选字段会删除并按上述方式采样；未知 discriminator 和非法核心字段仍会拒绝。`metadata` 里除 `session_id`、`conversation_id` 外的键不会进入路由 metadata；图片 URL 不是 `http`、`https` 或 `data:image/*;base64,...` 时拒绝请求；图片 part 总数超过 20 或 data URL 超过 20 MiB 时拒绝请求。
 
@@ -231,7 +243,7 @@ OpenAI Responses 请求中的工具会保留在 canonical tool 记录中，用�
 
 最终上游 body 在序列化前会递归检查顶层 `tools` 和 Responses Lite `additional_tools.tools`。`function`、`custom`、`tool_search`、`namespace` 的 `description` 缺失、为 `null`、空字符串或纯空白时会补稳定的非空说明；已有非空说明保持不变，MCP、web search 等其它工具类型不改写。
 
-转换：上游同为 Responses 时，会按原顺序重建 typed message、reasoning、function/custom/tool-search call/output item，并保留 identity/status；不支持的 custom/tool-search/namespace tool 仍通过兼容 adapter 包装成 function。跨协议时，顶层 text/image item 会合并成 user message，function call 转为 assistant tool call，output 转为 tool message；非 conversation item 不会生成幽灵空 user message，相邻 assistant 文本/function call 会合并为同一工具回合。其它 item 家族由语义门禁拒绝，除非上述 verified Codex resume 降级明确删除。
+转换：上游同为 Responses 时，会按原顺序重建 typed message、reasoning、function/custom/tool-search call/output item，并保留 identity/status；不支持的 custom/tool-search/namespace tool 仍通过兼容 adapter 包装成 function。跨协议时，顶层 text/image item 会合并成 user message，function call 转为 assistant tool call，output 转为 tool message（output 必须跟在具有相同 `call_id` 的 call 之后，非文本 output 部分被拒绝而不是压平成文本）；非 conversation item 不会生成幽灵空 user message，相邻 assistant 文本/function call 会合并为同一工具回合。其它 item 家族由语义门禁拒绝，除非上述 verified Codex resume 降级明确删除。
 
 拒绝或归一化：已识别 item、content part、image URL、tool、tool choice、context-management 和 cache-control envelope 中的未知可选字段会删除；未知 item/content type 与非法核心字段仍会拒绝。`metadata` 除 `session_id`、`conversation_id` 外不会进入路由 metadata；图片校验规则与 Chat Completions 相同。
 
@@ -341,7 +353,7 @@ Provider 按 `CanonicalRequest.UpstreamAPI` 选择上游路径；为空时，`op
 
 路径：`POST https://api.githubcopilot.com/v1/messages`。
 
-Provider 从 `SystemBlocks` 和 `SourceMessages` 重建有序原生 block，并重建原生 tools/tool choice、`max_tokens`、stop sequences、thinking 和 metadata。`Anthropic-Version` 使用 typed 客户端值，缺省为 `2023-06-01`；beta token 经过已验证白名单；vision header 从 typed 图片内容推导。Authorization 与 Copilot identity header 始终由服务端生成。
+Provider 从 `SystemBlocks` 和 `SourceMessages` 重建有序原生 block，并重建原生 tools/tool choice、`max_tokens`、stop sequences、thinking 和 metadata。`Anthropic-Version` 使用 typed 客户端值，缺省为 `2023-06-01`；beta token 经过已验证白名单；vision header 从 typed 图片内容推导。Authorization 与 Copilot identity header 始终由服务端生成。stop sequences 始终以 `stop_sequences` 字符串数组发送，`tool_use.input` 始终是 JSON 对象（见上文请求侧保真规则）。
 
 ## 响应适配
 
@@ -353,7 +365,7 @@ Provider 从 `SystemBlocks` 和 `SourceMessages` 重建有序原生 block，并�
 | OpenAI Responses | `response` | `response.created`、`response.output_text.delta`、`response.completed` 等事件 |
 | Anthropic Messages | Anthropic message shape | `message_start`、`content_block_delta`、`message_delta`、`message_stop` 等事件 |
 
-Usage 会统一为 input/output/cached/reasoning tokens，仅用于统计，不再用于 Token 配额控制；金额、价格与费用估算不再输出或用于准入。Canonical `InputTokens` 采用 inclusive 口径，即 fresh input + cache read + cache write；因此 Chat/Responses 输出 inclusive 总量与 cached detail，而 Anthropic 输出会从 `input_tokens` 扣除两个 cache 子桶，并分别写入 `cache_read_input_tokens` / `cache_creation_input_tokens`。九条路由均满足 `fresh + cache_read + cache_creation == canonical input`。内部来源明确为 `upstream`、`estimated` 或 `missing`，并同时持久化到 provider-attempt journal 与 usage ledger。上游缺失 usage 时，客户端 JSON 会省略该字段，不再伪造零值对象；上游显式返回的全零对象仍会保留。Responses 流式 usage 会同时包含 OpenAI 风格的 `input_tokens_details.cached_tokens`、`output_tokens_details.reasoning_tokens`，以及网关扩展的 cache 字段。
+Usage 会统一为 input/output/cached/reasoning tokens，仅用于统计，不再用于 Token 配额控制；金额、价格与费用估算不再输出或用于准入。Canonical `InputTokens` 采用 inclusive 口径，即 fresh input + cache read + cache write；因此 Chat/Responses 输出 inclusive 总量与 cached detail，而 Anthropic 输出会从 `input_tokens` 扣除两个 cache 子桶，并分别写入 `cache_read_input_tokens` / `cache_creation_input_tokens`。九条路由均满足 `fresh + cache_read + cache_creation == canonical input`。内部来源明确为 `upstream`、`estimated` 或 `missing`，并同时持久化到 provider-attempt journal 与 usage ledger。上游缺失 usage 时，客户端 JSON 会省略该字段，不再伪造零值对象；上游显式返回的全零对象仍会保留。Responses 流式 usage 会同时包含 OpenAI 风格的 `input_tokens_details.cached_tokens`、`output_tokens_details.reasoning_tokens`，以及网关扩展的 cache 字段。Chat usage 无论是否流式，非零时都包含 `prompt_tokens_details.cached_tokens` 与 `completion_tokens_details.reasoning_tokens`；非流式响应还保留网关扩展字段。
 
 流式完成语义是显式的：Chat 只有在先收到已校验的非空最终 `finish_reason` 后才接受 `[DONE]`，EOF 也只能在已有同一终态证据时完成；Responses 上游必须出现 `response.completed` 或 `response.incomplete`，output/content/item done 事件都不能作为 response 级终态证据；原生 Messages 只有收到 `message_stop` 才成功。畸形 Chat SSE JSON 会立即终止；Messages 在接受 `message_stop` 前会校验每个 content block index 的 start/delta/stop 类型与生命周期。同协议 Responses 保留上游 response ID 与 output/content/summary index。GitHub Copilot 可能在同一 `output_index` 的每帧轮换 `item_id`；收到显式 `response.output_item.added` 后，Gateway 以该 index 和 item kind 为准，保留首帧 item ID，并把后续 frame ID 归为别名，避免每个 token 被拆成独立 output item。真实的隐式多 item 与 kind 冲突仍保持分离或 fail closed。所有下游 Responses JSON event 都会获得从 0 单调递增的 `sequence_number`；标准 done/completed 终态快照仍携带完整文本，但不会被重新播放成 text delta。同协议 Messages 保留 block index、thinking signature、tool ID、stop reason、`stop_sequence` 和 usage。Chat、Responses、Messages 非流 body 都必须只含一个 JSON 值，随后为 EOF。Responses incomplete 会返回客户端，并按 `incomplete` 而非 `success` 记账。failed event、读错误、畸形 frame、尾随 JSON 和提前 EOF 都会形成协议失败，不会伪造成功终态。
 
@@ -362,6 +374,18 @@ Responses refusal item 保持为原生 Responses 语义。非流式 refusal 如�
 跨协议终态只在语义等价时归一化：`end_turn`/`stop_sequence` 转为 Chat `stop`，`tool_use` 转为 `tool_calls`，`max_tokens`/`length` 转为 Responses `incomplete: max_output_tokens` 或 Chat `length`。已输出部分工具调用不能覆盖 `length`。其它来源协议专属终态 fail closed。
 
 原生 Responses 分别保留 response 与输出项的状态，包括 incomplete 输出项。只存在于终态快照的 reasoning 项，即使摘要为空也保留其 ID 和加密续接状态。将输出回放为原生 Responses 输入时保留 message `phase`；目标协议无法表达的 phase 会被拒绝，而不是静默删除。
+
+响应侧保真规则（由流写入器与网关收尾逻辑执行）：
+
+- 响应级终态优先于工具项是否存在：Responses `incomplete: max_output_tokens` 即使已有 completed 的 function item，也转为 Chat `finish_reason:"length"` 或 Messages `stop_reason:"max_tokens"`，已完成的 item 保留。
+- Responses 流失败或不完整结束时不为未结束的 item 伪造成功：只有收到原生 `output_item.done` 的工具 item 才算完成；仍开放的工具不发 `arguments.done` / `output_item.done`，在失败快照中为 `incomplete`，未观测到 usage 时不伪造 usage。来自 Chat 或 Messages 源的工具没有原生 done 事件，失败时一律视为开放。
+- 原生 Responses 的 `output: []` 对 Responses 客户端保持为空（流式与非流式一致）；只有产生了文本的 Chat 或 Messages 源才会合成 `message` item，且带 `id` 与 `status`。
+- Messages 上游服务 Chat 或 Responses 客户端时，`content_block_start` 自带的初始文本会送达，Chat `tool_calls[].index` 从 0 开始按工具计数，与 Messages block index 无关。原生 Messages 保留上游 block index。所有 Chat 客户端的每个 `tool_calls[].index` 至多输出一次 `id`、`type` 与 `function.name`，后续增量只带 `index` 与 `function.arguments`，因为 OpenAI 客户端会拼接增量。
+- Chat 上游可能把工具身份分帧（先 `id`/`type`，后 `name` 与参数）。面向 Responses 与 Messages 客户端时，写入器缓存这些增量直到 `id` 与 `name` 都已知，缓存上限复用 8 MiB 帧上限；身份始终不全或超限时以协议错误结束（`incomplete_tool_call_identity`、`tool_call_identity_buffer_exceeded`）。Messages content block 顺序按身份补全顺序。这类转换失败账本记为 `error`（`outcome_unknown`），不惩罚账号；只有写客户端连接失败才记为 `canceled`。
+- Chat 流的每个 chunk 都带 `id`、`object`、`created`、`model`，首个 chunk 为 `delta:{role:"assistant",content:""}`。只有设置了 `stream_options.include_usage:true` 的客户端才会收到 usage：它位于 finish chunk 之后、`[DONE]` 之前，是单独的 `choices:[]` chunk，含 `prompt_tokens`、`completion_tokens`、`total_tokens`，非零时附 `prompt_tokens_details.cached_tokens` 与 `completion_tokens_details.reasoning_tokens`。网关对 Chat 上游始终请求 usage 以保证账本完整，并消费客户端的选择。
+- 用量账本把“上游流或响应上最后观测到的 usage 快照”与上游结果、交付状态分开保存。客户端取消、客户端写失败、上游 error 事件或转换失败时，该次尝试以 `outcome_unknown` 收尾并带该快照及其来源（未观测到则为 `missing`）；不等待末帧、不估算、不多写一次数据库，并发租约仍会释放。
+- 原生 Messages 上游的 `error` 事件仅在白名单 `overloaded_error` 与 `rate_limit_error` 时把类别带给客户端（Messages 客户端保持原名；Chat 与 Responses 客户端分别收到 `server_error` 与 `rate_limit_exceeded`），文案使用网关固定文本而非上游原文。其余类别（包括池内账号的认证、权限错误）一律保持通用 `stream_error`，避免把账号故障伪装成客户端自己的凭据错误。
+- 上游 SSE 分帧接受 LF、CRLF 与单独的 CR 换行（含 CRLF 被切在两次 read 之间）、多行 `data:` 与注释；单个事件仍限 8 MiB，未完成事件只在可能完成时才扫描，而不是每次 read 都重扫。
 
 真实网关探针与原始 frame 的隐私边界见[人工验证](runbooks/manual-validation.zh.md)，不把一次本地调试结果当作新的客户端合同。
 
@@ -378,4 +402,6 @@ Responses refusal item 保持为原生 Responses 语义。非流式 refusal 如�
 - Anthropic `stop_sequences` 会改名为上游 `stop`；返回的具体 `stop_sequence` 值在 Chat/Responses 输出中省略，但保留等价终态原因。
 - 未知 Responses item/content type 和未知 Anthropic block type 会被拒绝，不会作为任意 JSON 透传。
 - 原生非流式 Responses 保留 message、reasoning、function、custom、tool-search output item；未知上游 item 家族属于协议错误。
+- 原生 Responses 的 `reasoning.content`（`reasoning_text` 片段）仅在 Responses → Responses 时原位转发（非流输出与流式 item 事件），客户端在 `input` 中回放时也会原样发往上游；不会并入 `summary`，不写日志、不持久化，也不会输出给 Chat 或 Messages 客户端；网关不披露超出上游已返回给该客户端的内容。
+- 非流式上游成功响应体有大小上限；流可配置可选的期限与 `: keepalive` SSE 注释，见 [operations](operations.zh.md) 中 `provider.max_response_bytes` 与 `provider.stream_*` 行。
 - 跨协议流会重建兼容 shape，并把来源 lifecycle/block/item identity 的省略声明为已知 shape 归一化；Anthropic cache metadata 与等价 stop-sequence 值可省略，refusal、没有已验证桥接的 reasoning/thinking signature、非 final message phase、tool namespace/type 等不可表达语义会在 payload 写出前 fail closed。

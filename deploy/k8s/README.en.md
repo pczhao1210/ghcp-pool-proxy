@@ -80,7 +80,9 @@ RELEASE_MANIFEST=/secure/path/release-manifest.env \
   deploy/k8s/apply.sh staging
 ```
 
-The Kustomize sources retain human-readable `*-latest` tags. `apply.sh` validates the release manifest schema against the repository migration target and rewrites all four rendered application/migration images to the manifest digests before applying them. This applies to production, staging, and test; the test data-service images remain the fixed `postgres:16-alpine` and `redis:7-alpine`. The production `registry.invalid` placeholders are release-manifest inputs, not files to edit by hand.
+Every overlay (production, staging, and test) renders the same `registry.invalid/ghcp-pool-proxy/<role>:replace-me` placeholders; they are release-manifest inputs, not files to edit by hand. `apply.sh` validates the release manifest schema against the repository migration target and replaces each role's placeholder with that role's `repository@sha256:...` from the manifest, so any `RELEASE_IMAGE_REPOSITORY` works for all three environments; it fails if an unresolved placeholder or a non-digest image remains. The test data-service images remain the fixed `postgres:16-alpine` and `redis:7-alpine`. The migration manifest manages only the Job's NetworkPolicies (`default-deny`, `allow-dns-egress`, `allow-migration-egress`); application egress and ingress policies come only from the application manifest, so a redeploy never resets their resolved ports (for example Azure Managed Redis on `10000`).
+
+Before replacing the migration Job, `apply.sh` refuses to continue while any Gateway/Admin/Worker/org-sync Deployment has replicas and the Namespace annotation `ghcp-pool-proxy.io/schema-version` is missing or differs from the release schema; drain and scale the writers to zero, or set `GHCP_DRAIN_CONFIRM=drained` after draining them yourself. The annotation is written after each successful rollout. `apply.sh` also stamps `ghcp-pool-proxy.io/runtime-secret-revision` (the `ghcp-runtime-secrets` `resourceVersion`, never a value) on every application pod template, so rotating that Secret rolls the Deployments even when the release is unchanged.
 
 ## Central Secret Sources
 

@@ -14,6 +14,8 @@ spec:
       app.kubernetes.io/part-of: ghcp-pool-proxy
   template:
     metadata:
+      annotations:
+        ghcp-pool-proxy.io/runtime-secret-revision: unset
       labels:
         app.kubernetes.io/component: admin
         app.kubernetes.io/part-of: ghcp-pool-proxy

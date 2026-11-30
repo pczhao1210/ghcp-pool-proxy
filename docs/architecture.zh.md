@@ -115,7 +115,7 @@ Admin 与调度器写入持久同步请求，Worker 使用 lease/fence 认领后
 - 接收 OpenAI Chat Completions、OpenAI Responses API 和 Anthropic Messages 请求。
 - 统一转换成 canonical request。
 - 执行认证、模型目录映射、路由、全局及账号级 RPM 原子准入、流式转发和错误回写。
-- 启动时加载 router 快照，并定期从 PostgreSQL 刷新 pool、账号关系和 active binding。
+- 启动时加载 router 快照，并定期在同一个只读 `REPEATABLE READ` PostgreSQL 事务里刷新 pool、账号关系、active binding 和模型能力证据，发布的快照不会混合两个数据库状态。
 - 记录 trace、latency、token、sticky、provider error 和 usage ledger。
 
 ### Canonical 协议层

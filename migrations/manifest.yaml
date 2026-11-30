@@ -183,3 +183,17 @@ migrations:
     repair_policy: fail-closed
     preconditions: [schema-version-20]
     postconditions: [binding-admission-ownership, renewable-dispatch-lease, provider-attempt-ledger-default, schema-version-21]
+  - id: 22
+    path: 022_logical_delete_account_source.sql
+    sha256: 48ec9b7b50042f3c220acd8cd408b87e962c646b532750ffdb49629d0cf40e1d
+    phase: expand
+    transaction: per-migration
+    from_schema: 21
+    to_schema: 22
+    consumers: [gateway, admin, worker]
+    min_protocol: 1
+    max_protocol: 2
+    retryable: true
+    repair_policy: fail-closed
+    preconditions: [schema-version-21]
+    postconditions: [logical-delete-columns, account-source-check, schema-version-22]

@@ -115,7 +115,7 @@ Admin and the scheduler enqueue durable synchronization requests. Worker claims 
 - Receives OpenAI Chat Completions, OpenAI Responses API, and Anthropic Messages requests.
 - Converts requests into a canonical request model.
 - Handles authentication, model catalog mapping, routing, atomic global/account RPM admission, streaming proxying, and error mapping.
-- Loads router snapshots at startup and periodically refreshes pools, account memberships, and active bindings from PostgreSQL.
+- Loads router snapshots at startup and periodically refreshes pools, account memberships, active bindings, and model capability evidence from one read-only `REPEATABLE READ` PostgreSQL transaction, so a published snapshot never mixes two database states.
 - Records traces, latency, token usage, sticky metrics, provider errors, and usage ledger entries.
 
 ### Canonical Protocol Layer

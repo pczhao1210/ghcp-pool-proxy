@@ -48,12 +48,12 @@ deploy/deploy.sh --start
 Startup flow:
 
 - Checks Linux, Docker, Docker Compose, `curl`, and related dependencies.
-- Creates the default persistent root at host `~/ghcp_proxy` and bind-mounts PostgreSQL/Redis data directories into containers.
-- Creates `~/ghcp_proxy/config.yaml` and `~/ghcp_proxy/.env` automatically on first start; `generate-config` can create the YAML in advance. Neither command overwrites an existing file.
+- Creates the default persistent root at host `~/ghcp_proxy` and bind-mounts PostgreSQL/Redis data directories into containers. It records the configured data directories in a `.ghcp-pool-proxy-data` marker under that root, which `reset` later requires.
+- Creates `~/ghcp_proxy/config.yaml` and `~/ghcp_proxy/.env` automatically on first start; `generate-config` can create the YAML in advance. Neither command overwrites an existing file. When PostgreSQL data already exists, `start` refuses to generate new secrets for a missing or incomplete `.env` (`POSTGRES_PASSWORD`, `ADMIN_TOKEN`, `CREDENTIAL_MASTER_KEY`); restore the matching `.env` from backup instead.
 - Stops when an existing persistent directory is missing its YAML, rather than silently restoring default configuration.
 - Validates the bundled non-sensitive release manifest against the bundled schema, derives and directly pulls the four runtime `repository@sha256:...` references from that manifest, and also pulls the PostgreSQL and Redis images.
 - Starts PostgreSQL and Redis, then waits for health checks.
-- Runs the dedicated manifest-backed migration image with a file-mounted DSN. Empty databases receive `001_init.sql` followed by incremental migrations to the target schema; recognized schema versions 1 through 9 reconcile through `010_legacy_schema_reconciliation.sql`; version 10 and later use their numbered migration path. Partial schemas and unmarked version-10-or-later schemas fail closed.
+- Runs the dedicated manifest-backed migration image with a file-mounted DSN. Before migrating from a different earlier schema, it refuses to continue while Gateway, Admin, or Worker containers are still running: drain requests, run `deploy/deploy.sh --stop`, then retry; `GHCP_DRAIN_CONFIRM=drained` overrides the check once you have drained the writers yourself. Empty databases receive `001_init.sql` followed by incremental migrations to the target schema; recognized schema versions 1 through 9 reconcile through `010_legacy_schema_reconciliation.sql`; version 10 and later use their numbered migration path. Partial schemas and unmarked version-10-or-later schemas fail closed.
 - Starts gateway, admin, and worker.
 - Starts a log collector that writes compose logs hourly to `~/ghcp_proxy/logs/ghcp-proxy-YYYYMMDD-HH.log` with 30-day retention by default.
 
@@ -76,9 +76,13 @@ GHCP_RESET_CONFIRM=reset deploy/deploy.sh --reset
 deploy/deploy.sh --start
 ```
 
+`--reset` deletes data only after proving what it owns. It refuses when `.env` is missing; when the PostgreSQL and Redis directories are identical or nested; when either directory would also remove the data root, `.env`, `config.yaml`, logs, runtime state, the Compose file, or `$HOME`; when the `.ghcp-pool-proxy-data` marker is missing or records different directories (a legacy install runs `--start` once to write it); when running containers mount other host paths; or when `docker compose down` fails or leaves containers behind. Each refusal states its reason and deletes nothing.
+
 For local development, use `./start.sh --reset`; it resets Docker Compose volumes and rebuilds the database using the initial snapshot and subsequent manifest-backed migrations.
 
-For source-tree validation, `./start.sh --new` runs Go tests unless `--skip-tests` is set, rebuilds the app images, recreates gateway/admin/worker, and runs HTTP smoke checks. The smoke client profile has a concrete `pool_id`: with `PROVIDER=fake` it targets the seeded local smoke pool; with `PROVIDER=copilot` it targets the first active shared pool when one exists. The smoke payload includes stable `user` and `session` identifiers so binding-pool errors are easier to diagnose.
+For source-tree validation, `./start.sh --new` runs Go tests unless `--skip-tests` is set, rebuilds the app images, recreates gateway/admin/worker, and runs HTTP smoke checks. `make up` runs the same script with `--new --skip-tests --skip-smoke`, so an empty database is initialized through the script's configuration generation and migration order. The smoke client profile has a concrete `pool_id`: with `PROVIDER=fake` it targets the seeded local smoke pool; with `PROVIDER=copilot` it targets the shared pool named by `SMOKE_POOL_ID` (a UUID that must already exist). Without `SMOKE_POOL_ID` a real-provider run refuses unless `--skip-smoke` is set, and the smoke client is disabled rather than bound to a shared pool. The smoke payload includes stable `user` and `session` identifiers so binding-pool errors are easier to diagnose.
+
+The development stack is loopback-only. Gateway, Admin, and Worker ports bind to `127.0.0.1` (`DEV_BIND_ADDR` overrides it; `DEV_BIND_ALL=1` binds `0.0.0.0` and prints a warning), and PostgreSQL and Redis are not published to the host. Development defaults (`dev-admin-token`, the built-in credential master key, and the default API key) are accepted only with `PROVIDER=fake`; with `PROVIDER=copilot`, `start.sh` refuses to continue until `ADMIN_TOKEN` and `CREDENTIAL_MASTER_KEY` are set to non-default values, and a smoke run also needs a non-default `API_KEY`. The final summary never prints `API_KEY` or `ADMIN_TOKEN`. Changing `CREDENTIAL_MASTER_KEY` on an existing development database invalidates credentials stored under the previous key: re-onboard them or run `./start.sh --reset`.
 
 VM Docker persistence:
 
@@ -95,7 +99,7 @@ VM Docker persistence:
 
 The accounts table, Admin API, and dashboard do not impose a hard total-account limit, so 100 accounts do not require a wider database field or a raised batch limit. Account records themselves are small; size capacity by concurrent model requests and SSE streams rather than by registered accounts. New accounts default to concurrency `6`, which gives 100 accounts a theoretical 600 shared-account slots. Binding pools default to concurrency `10`, giving 100 users that each bind one account a theoretical 1000 binding slots. These are account-side ceilings, not recommended single-VM operating points.
 
-RPM defaults are `60` per account and `6000` globally, matching the sum of 100 account limits. The global rate limit accepts at most 6000 starts in a rolling minute, or about 100 starts/second if evenly distributed. A Redis Lua script atomically removes expired entries, checks both windows, and admits a start; rejected attempts consume neither window's capacity. The gateway does not wait in a server-side queue: it returns 429 immediately and expects clients to retry with backoff and jitter, avoiding queued requests holding connections and memory. RPM limits starts but does not cap active streams, and client traffic still has no gateway-wide active-request lease. Monetary and Token quotas are removed; billing and consumption limits are managed in GitHub.
+RPM defaults are `60` per account and `6000` globally, matching the sum of 100 account limits. The global rate limit accepts at most 6000 starts in a rolling minute, or about 100 starts/second if evenly distributed. A Redis Lua script atomically removes expired entries, checks both windows, and admits a start; rejected attempts consume neither window's capacity. A transport-level replay of the same admission does not consume capacity twice. Negative `BUDGET_MAX_RPM_*` values are rejected at startup and fail closed in the checker; `0` still means unlimited. The gateway does not wait in a server-side queue: it returns 429 immediately and expects clients to retry with backoff and jitter, avoiding queued requests holding connections and memory. RPM limits starts but does not cap active streams, and client traffic still has no gateway-wide active-request lease. Monetary and Token quotas are removed; billing and consumption limits are managed in GitHub.
 
 The following sizes assume PostgreSQL, Redis, gateway, admin, and worker all run on one VM and the workload is interactive coding rather than sustained batch traffic. They are starting points for load testing, not unbenchmarked throughput guarantees.
 
@@ -155,7 +159,7 @@ deploy/deploy-cluster.sh azure apply
 
 For a new AKS cluster, Bicep creates a user-assigned control-plane identity, grants its principal the built-in Network Contributor role at the node-subnet scope, and makes cluster creation depend on that assignment. The operator therefore needs permission to create managed identities and role assignments on that subnet. Reusing Redis does not change its SKU or database policy, but the deployment still creates a private endpoint, private DNS zone/link, and zone group for the selected VNet; the operator needs the corresponding network and private-link permissions.
 
-After infrastructure resolution, the script obtains the AKS context, writes namespace-scoped application and migration Secrets from hidden inputs, renders release-manifest digests, runs the migration Job, applies workloads, waits for rollout, and performs the configured smoke checks. Temporary parameter and Secret files use mode `0600` and are removed on exit. Do not put credentials in command-line arguments, shell history, checked-in parameter files, or logs.
+After infrastructure resolution, the script obtains the AKS context and refuses to continue unless the active kubectl context's API server is the selected AKS cluster, so a leftover context can never receive the Secrets. It then writes namespace-scoped application and migration Secrets from hidden inputs, renders release-manifest digests, runs the migration Job, applies workloads, and waits for rollout. Success means the Deployments are verified ready; model requests are not verified. The script runs no smoke check, so run `scripts/gateway_smoke.sh` against a staging Client (and the compatibility, ingress/TLS, and observability acceptance steps your environment owns) before treating the release as accepted. A Secret rotation without a release change still restarts the application: the apply step stamps the runtime Secret's `resourceVersion` (never its value) on every pod template, and the Deployments roll when it changes. Temporary parameter and Secret files use mode `0600` and are removed on exit. Do not put credentials in command-line arguments, shell history, checked-in parameter files, or logs.
 
 This Azure baseline provisions only VNet/subnets, AKS, PostgreSQL, Managed Redis, and their required private connectivity. A successful Bicep build, fake render, or what-if is not live-environment acceptance. Before production apply, independently approve and validate subscription/region quota, Azure Policy, subnet permissions, DNS, ingress/TLS, observability, backup/restore, HA, cost, and rollback ownership. The entry point does not provide destroy automation.
 
@@ -169,7 +173,7 @@ Older generated YAML may quote `github.opencode_device_flow_enabled` or `health.
 
 RPM limits, feature flags, model catalog, gateway public URL, client/GitHub fallback keys, and usage retention are stored in PostgreSQL and remain editable in Dashboard. For retention, a DB value overrides the YAML or environment startup fallback, which overrides the built-in default. Worker refreshes retention before each maintenance pass, currently every five minutes; no restart is required. Lowering a non-zero window can permanently drop older complete partitions, while `0` disables pruning for that tier.
 
-Dashboard Events opens in the focused `Changes` view, which excludes routine credential-expiry and auto-reactivation-start notifications before pagination. `All events` preserves access to the complete audit stream. The credential warning worker now records at most one audit event for each `credential_id + expires_at`; renewing a credential creates a new warning cycle. Existing duplicate rows are retained rather than deleted.
+Dashboard Events opens in the focused `Changes` view, which excludes routine credential-expiry and auto-reactivation-start notifications before pagination. `All events` preserves access to the complete audit stream. Older events load on demand with `Load earlier events` (`limit=100`, `offset` = rows already shown, de-duplicated by event id); switching the view restarts at the first page, and a failed load is shown as an error rather than as an empty list. The credential warning worker now records at most one audit event for each `credential_id + expires_at`; renewing a credential creates a new warning cycle. Existing duplicate rows are retained rather than deleted.
 
 The recommended Copilot compatibility flags are `copilot_compat_anthropic_beta_enabled`, `copilot_compat_thinking_tool_choice_enabled`, `copilot_compat_cache_control_enabled`, and `copilot_compat_vision_header_enabled`. Migration 015 seeds all four as `true`; Gateway treats missing/unreadable values as enabled and caches a resolved value for up to 60 seconds. These flags control reviewed request compatibility rules, not selection of the upstream wire protocol. Anthropic models use native Messages by default and are rolled back per model with `upstream_api=chat_completions`.
 
@@ -182,8 +186,9 @@ The recommended Copilot compatibility flags are `copilot_compat_anthropic_beta_e
 | `gateway.idle_timeout` | Keep-alive idle timeout, default `120s` |
 | `GATEWAY_BIND_ADDR` / `ADMIN_BIND_ADDR` | VM host interfaces for published Gateway/Admin ports; both default to `127.0.0.1`. Use SSH forwarding or a TLS-terminating private ingress; never expose plaintext Admin on an untrusted network. |
 | `WORKER_METRICS_ADDR` | Worker health and retention-metrics listen address, default `:8002`; VM Compose publishes it only on host `127.0.0.1` |
-| `WORKER_ROLES` | Comma-separated Worker loops: `all` (default), `credential-warning`, `health`, `metrics-sync`, `usage-rollup`, `provider-attempts`, `binding-expiry`, or `capability-sync`. Both Compose baselines pass this variable through. Kubernetes runs `metrics-sync` in the dedicated `ghcp-org-sync-worker`; only the production Copilot overlay adds `capability-sync` to the general Worker, while fake-provider overlays omit it. Capability fencing uses PostgreSQL and does not require Redis. |
+| `WORKER_ROLES` | Comma-separated Worker loops: `all` (default), `credential-warning`, `health`, `metrics-sync`, `usage-rollup`, `provider-attempts`, `binding-expiry`, or `capability-sync`. Both Compose baselines pass this variable through. Kubernetes runs `metrics-sync` in the dedicated `ghcp-org-sync-worker`; only the production Copilot overlay adds `capability-sync` to the general Worker, while fake-provider overlays omit it. Capability fencing uses PostgreSQL and does not require Redis. The `health` role (included in `all`) requires a valid Redis configuration: it exits at startup with an explicit error instead of running without Redis. |
 | `ORG_SYNC_ENABLED` | Enables GitHub organization metrics and seat sync. Defaults to `false`; when disabled, the Worker does not process sync work and the related Admin API routes return `404`. VM writes a missing value without replacing an existing `.env` value. Kind and Azure pass the same environment variable to their Kustomize runtime ConfigMap. |
+| `ORG_SYNC_REPORT_HOSTS` | Optional comma-separated hosts (`example.com` or `*.example.com`) that metrics sync may download signed usage reports from in addition to public hosts. Empty by default. When the GitHub API base URL is HTTPS, downloads require HTTPS, a public host, and at most 3 redirects, each revalidated; the `Authorization` header and cookies are never sent to the download host, and API calls never follow redirects to another host. Only Compose/Kustomize files that pass this variable through apply it. |
 | `CAPABILITY_SYNC_MATRIX_PATH` | Versioned compatibility matrix used by `capability-sync`; source default `compatibility/matrix.json`, packaged Worker default `/srv/ghcp/compatibility/matrix.json` |
 | `CAPABILITY_SYNC_INTERVAL` / `CAPABILITY_SYNC_RUN_TIMEOUT` / `CAPABILITY_SYNC_LEASE_DURATION` | Capability collection cadence and fencing deadlines; defaults `1h`, `10m`, and `11m` |
 | `CAPABILITY_EVIDENCE_TTL` | Persisted account-model evidence freshness window, default `24h`; must exceed the sync interval |
@@ -204,6 +209,7 @@ The recommended Copilot compatibility flags are `copilot_compat_anthropic_beta_e
 | `maintenance.hourly_retention_days` | Hourly-rollup UTC daily partition fallback, default `90`; set to `0` to disable automatic pruning |
 | `maintenance.daily_retention_months` | Complete prior daily-rollup month fallback, default `13`, in addition to the current month; set to `0` to disable automatic pruning |
 | `maintenance.partition_ahead_days` | Number of ledger daily partitions the worker creates ahead, default `7` |
+| `maintenance.provider_attempt_retention_days` | Opt-in pruning of completed, materialized provider attempts; env `PROVIDER_ATTEMPT_RETENTION_DAYS`. Default `0` keeps them forever; otherwise `7`–`3650`. Startup-only, not a Dashboard setting. See [provider attempt retention](#provider-attempt-retention) |
 | `usage_writer.queue_size` | Gateway in-memory usage queue capacity, default `10000` |
 | `usage_writer.batch_size` | Maximum records per materialization batch, default `500` |
 | `usage_writer.flush_threshold` | Burst backlog that triggers an immediate batch, default `100`, capped at batch size |
@@ -213,6 +219,9 @@ The recommended Copilot compatibility flags are `copilot_compat_anthropic_beta_e
 | `logging.success_sample_rate` | Successful access-log sample rate, default `0.01`; errors are always logged |
 | `provider.type` | Upstream provider type, `copilot` by default for VM deployment |
 | `provider.base_url` / `provider.timeout` | Optional Copilot endpoint override and upstream timeout |
+| `provider.max_response_bytes` (`COPILOT_MAX_RESPONSE_BYTES`) | Cap on a non-stream upstream success body, default and `0` = `32 MiB`; negative values are rejected. An oversize body returns a controlled upstream protocol error (`response_too_large`, HTTP 502) with no upstream content |
+| `provider.stream_first_frame_timeout` / `provider.stream_idle_timeout` (`COPILOT_STREAM_FIRST_FRAME_TIMEOUT` / `COPILOT_STREAM_IDLE_TIMEOUT`) | Optional deadlines for the first upstream byte and for silence between bytes; default `0` (off), negative rejected. Expiry closes the upstream stream and reports `network_timeout`. At most two timers per stream, refreshed on each read; while a slow client keeps the stream buffer full, expiry re-arms instead of closing, so downstream backpressure never penalizes the account |
+| `provider.stream_keepalive_interval` (`COPILOT_STREAM_KEEPALIVE_INTERVAL`) | Optional SSE comment (`: keepalive`) written to the client after this much upstream silence; default `0` (off), otherwise at least `30s` (at most two small writes per minute per silent stream) |
 | `postgres_pool.max_open_connections` | Maximum PostgreSQL connections opened by each application process, default `12` |
 | `CREDENTIAL_MASTER_KEY` | Credential encryption master key |
 | `github.oauth_client_id` | Optional override for the GitHub OAuth App client ID used by dashboard Device Flow. Defaults to the built-in GitHub OAuth Client ID. |
@@ -248,7 +257,7 @@ flowchart TD
 - Before a request, the gateway reads `account_id` from router selection, then loads and caches the token by that `account_id`.
 - Pool membership is managed by `pool_accounts`; each account belongs to at most one pool and each client profile points to exactly one pool.
 - Redis sticky keys include pool, model, request format, and affinity hash; sticky only affects account reuse within the same scope.
-- Organization/enterprise seat accounts should fill `account_source`, `org_id`, and `seat_status`; the router filters unavailable seats.
+- Organization/enterprise seat accounts should fill `account_source`, `org_id`, and `seat_status`; the router filters unavailable seats. `account_source` must be `personal`, `org_business_seat`, or `enterprise_seat`: Admin rejects anything else with `400`, a personal account must not set `org_id`, the router never selects an account with an unknown source, and migration 022 adds a database CHECK. Find legacy rows with `SELECT id, name, account_source FROM accounts WHERE account_source NOT IN ('personal','org_business_seat','enterprise_seat');`. The migration never fails on such rows: it leaves the constraint `NOT VALID` and logs a notice. Until a row is repaired, PostgreSQL rejects every UPDATE of it (including health and risk updates) because the constraint is evaluated per updated row, so repair promptly: set a valid `account_source`, then run `ALTER TABLE accounts VALIDATE CONSTRAINT accounts_account_source_check;`.
 - Per-account model evidence is published into the Router snapshot. Ordinary client profiles default to `allow_unknown`, and the Dashboard does not expose an entitlement selector. Controlled allowlisted profiles may retain `require_fresh` through backend configuration/API for fail-closed account/model/API filtering.
 
 For `require_fresh`, use the Admin capability API or Worker sync state to confirm fresh evidence for at least one active account. Unknown, stale, or mismatch evidence can leave the route unavailable. With `allow_unknown`, model access differences can still reach the provider, so keep those pools homogeneous. A Copilot `403` is classified as `permission_denied` and may increase that account's risk state.
@@ -294,12 +303,12 @@ flowchart TD
 ```
 
 - Run database migrations before deploying services.
-- This revision targets schema `21`: migration `020` separates in-progress capability evidence from published generations, and `021` adds request lifecycle ownership. Historical migrations and monetary columns are retained. Use the migration runner for both fresh databases and upgrades; running only the initial snapshot no longer creates the target schema. Drain old Gateway requests and stop old Workers before upgrading, then deploy the matching Gateway/Admin/Worker release together; mixed-version lifecycle and capability writers are not supported.
+- Before and after applying migrations, the runner verifies that the tables, primary keys, and columns required at the recorded `schema_version` (for schema 10 and later, including the schema 19–22 objects) exist, and refuses to continue when a marker claims a schema its objects do not match. Repair or restore the database; do not edit the marker to pass the check.- This revision targets schema `22`: migration `020` separates in-progress capability evidence from published generations, `021` adds request lifecycle ownership, and `022` adds the nullable `deleted_at` retirement column to `accounts`, `backend_pools` and `client_profiles` and a `CHECK` on `accounts.account_source` (`personal`, `org_business_seat`, `enterprise_seat`). The constraint is added `NOT VALID` and validated only when no account has another value; otherwise the upgrade still succeeds, the constraint stays `NOT VALID`, and any write to an offending row is rejected until you repair it (see the `account_source` audit query below) and run `ALTER TABLE accounts VALIDATE CONSTRAINT accounts_account_source_check`. Historical migrations and monetary columns are retained. Use the migration runner for both fresh databases and upgrades; running only the initial snapshot no longer creates the target schema. Drain old Gateway requests and stop old Workers before upgrading, then deploy the matching Gateway/Admin/Worker release together; mixed-version lifecycle and capability writers are not supported. The deployment scripts enforce this: `deploy/deploy.sh` refuses to migrate while the previous Gateway/Admin/Worker containers are running, and `deploy/k8s/apply.sh` refuses while any writer Deployment has replicas and the Namespace annotation `ghcp-pool-proxy.io/schema-version` (written after each successful rollout) is missing or differs from the target schema. Scale the writers to zero and rerun; set `GHCP_DRAIN_CONFIRM=drained` only after you have drained them yourself.
 - Before stopping old Workers, finish pending request/usage reconciliation and drain old Gateway requests. Remove `budget-recovery` from explicit `WORKER_ROLES` lists and obsolete daily-token/reservation environment settings before starting this release. Historical quota columns and settings remain inert; do not flush shared Redis or delete usage history. Account for the dispatch-renewal overhead documented in [routing](routing.en.md#rate-limits-and-concurrency) when sizing PostgreSQL.
 - Prefer admin workflows for changing pool membership, client profiles, and RPM thresholds.
 - Client creation and key rotation commit the authentication hash, retrievable encrypted key, and audit entry together. If encryption or persistence fails, the operation fails without partially rotating the key. An unchanged inactive pool permits client maintenance or disablement; creation, pool changes, and re-enabling still require an active pool. Pool changes serialize with binding creation and renewal and reject clients with live bindings.
 - Dashboard refreshes preserve unsaved configuration/model drafts and fence obsolete responses. Impact previews distinguish pool/client scope and destructive retention changes. A successful save means persisted configuration, not proof that every Gateway has loaded it; verify observations separately.
-- In multi-instance deployments, Redis and PostgreSQL must be available before services start. If the initial Redis ping or a later command fails, readiness returns `503`; RPM and distributed concurrency checks fail closed, while sticky affinity and binding caches fall back to ordinary routing or PostgreSQL. The retained Redis client resumes normal operation automatically after recovery.
+- In multi-instance deployments, Redis and PostgreSQL must be available before services start. If the initial Redis ping or a later command fails, readiness returns `503`; RPM and distributed concurrency checks fail closed, while sticky affinity and binding caches fall back to ordinary routing or PostgreSQL. The retained Redis client resumes normal operation automatically after recovery. If Redis was down at startup, the gateway retries verification of the existing PostgreSQL/Redis coordination manifest in the background (backoff capped at 30 s) and opens atomically once it matches; a missing or mismatching manifest keeps it closed and is never rebuilt automatically. Per request the gateway issues one manifest `GET` (no PING); in Redis Cluster mode topology is refreshed in the background every 5 s and fails closed when the verdict is older than 15 s, while `/readyz` still checks live.
 - The schema contract uses `backend_pools.allocation_mode` values `shared`, `user_binding`, and `session_binding`; user bindings use `user_id_*` columns, while session bindings use the separate `account_session_bindings` table.
 
 ## Daily Checks
@@ -307,7 +316,7 @@ flowchart TD
 | Check | Description |
 | --- | --- |
 | `GET /healthz` | Liveness check |
-| `GET /readyz` | Readiness check |
+| `GET /readyz` | Readiness check. Worker `/readyz` returns JSON: PostgreSQL and Redis dependency state, plus per enabled role `last_completed_at` and `oldest_pending_age_seconds` where a durable source exists: `usage-rollup` (both), `health` (last token probe; due unclaimed probes), `metrics-sync` (last completed org sync request; pending or running requests), `capability-sync` (last completed evidence version, omitted while it is the seeded `0`; pending refresh requests), `provider-attempts` and `binding-expiry` (backlog age only); `credential-warning` omits both. Only the `health` role validates the Redis coordination manifest; metrics/capability-only instances do not depend on Redis. Backlog age is informational and never fails readiness |
 | `GET /version` | Public Gateway `version`, `build_time`, and `git_revision`; no schema, configuration, or credentials |
 | `GET /metrics` | Gateway metrics check with `Authorization: Bearer <ADMIN_TOKEN>` |
 | Dashboard | Inspect account status, pool status, error events, token usage, cache hit rate, and sync status |
@@ -363,6 +372,8 @@ The dashboard Metrics tab shows these key indicators over the selected window:
 
 Prometheus text metrics also include cached/cache read tokens, cache write tokens, reasoning tokens, and cache hit ratio permille. If cache hit rate stays low, check client profile sticky policy, affinity strategy, session headers, and rebind/overflow metrics.
 
+The Metrics tab lists GitHub Metrics sync health per organization from `GET /admin/github/orgs` and one batch `GET /admin/github/orgs/sync-requests?sync_type=metrics&limit=20` (the newest `limit` requests per organization, 1–100, default 20, in a single query; `sync_type` is optional and must be `metrics` or `seats`; `404` when the org-sync control plane is off): last successful sync, pending metrics requests, retries (attempts after the first) and a masked last error (URLs and tokens redacted, truncated). `Not enabled` (the `copilot_metrics_sync_enabled` flag, per-org metrics, or the org-sync control plane is off) is shown separately from `Sync failing` and `Status unavailable` (request failed).
+
 Dashboard account, pool, and client saves preserve edits made while a prior save is in flight. The generated Codex startup script uses one-shot `-c` overrides; it does not replace the user's existing Codex configuration.
 
 When validating the 3000-IOPS target, also watch the gateway usage-write queue:
@@ -381,6 +392,7 @@ When validating the 3000-IOPS target, also watch the gateway usage-write queue:
 | `ghcp_usage_records_written_total` | Must continue to track completed requests that require accounting |
 | `ghcp_usage_partitions_dropped_total{granularity="raw|hourly|daily"}` | Advances by whole partitions at expiry and must not be replaced by large DELETE operations |
 | `ghcp_usage_retention_errors_total` / `ghcp_usage_retention_last_success_timestamp` | Retention errors should stay at `0`, and last success should advance about every five minutes |
+| `ghcp_provider_attempt_storage_bytes{table}` | Attempt journal and outbox growth; see [provider attempt retention](#provider-attempt-retention) |
 
 Scrape retention metrics from the worker at `http://127.0.0.1:8002/metrics`; usage-writer and Copilot transport metrics remain on the gateway `/metrics` endpoint and require `Authorization: Bearer <ADMIN_TOKEN>`. Use the Copilot transport metrics to decide whether the current per-host limit of `256` connections actually needs to increase:
 
@@ -409,6 +421,32 @@ Admin APIs support absolute date ranges: `/admin/usage/summary?from=2026-06-01&t
 
 Retention can be changed under Dashboard Config without restarting services. The UI asks for confirmation when a new non-zero value shortens the current window because the next maintenance pass can make that deletion irreversible.
 
+### Provider Attempt Retention
+
+`provider_attempts` and `usage_materialization_outbox` are durable request journals, not partitioned, and are not covered by ledger retention. The worker `usage-rollup` role reports their size every five minutes and, only when `maintenance.provider_attempt_retention_days` is non-zero, deletes a bounded amount of old history. The setting is read at Worker startup; restart Worker to change it.
+
+A row is deleted only when the attempt is `completed`, both its creation and finalization are older than the window, and its outbox row is `materialized` for longer than the window. Deleting the attempt cascades to its outbox row; outbox rows are never deleted alone. `outcome_unknown`, `rejected`, `abandoned`, and open attempts, plus `pending`/`error`/`conflict` outbox rows, are always kept. `usage_ledger`, rollups, and Dashboard totals are unaffected because they do not reference attempts. One pass deletes at most 50 batches of 2000 rows within 30 seconds (about 28.8M rows/day); reaching that limit logs a warning and continues on the next pass.
+
+| Metric | Meaning |
+| --- | --- |
+| `ghcp_provider_attempt_storage_bytes{table}` / `ghcp_provider_attempt_storage_estimated_rows{table}` | Total relation size and planner row estimate (from the last `ANALYZE`) for `provider_attempts` and `usage_materialization_outbox` |
+| `ghcp_provider_attempt_retention_days` | Active window; `0` means pruning is disabled |
+| `ghcp_provider_attempts_pruned_total` | Attempts deleted; their outbox rows go with them |
+| `ghcp_provider_attempt_retention_last_success_timestamp` | Last pass that finished or deferred at its limit; absent while disabled |
+| `ghcp_usage_retention_errors_total{stage="provider_attempt_prune|provider_attempt_storage_stats"}` | Should stay `0` |
+
+PostgreSQL `DELETE` does not shrink files: autovacuum makes the space reusable, so after enabling retention the byte gauge flattens instead of dropping. Run `VACUUM FULL` or `pg_repack` in a maintenance window only if disk must actually be returned. The proxy does not know disk capacity, so derive the trend in Prometheus against a budget you choose (`BUDGET_BYTES`):
+
+```promql
+# Daily growth
+sum(deriv(ghcp_provider_attempt_storage_bytes[1d])) * 86400
+# Days until the budget is reached
+(BUDGET_BYTES - sum(ghcp_provider_attempt_storage_bytes))
+  / clamp_min(sum(deriv(ghcp_provider_attempt_storage_bytes[1d])) * 86400, 1)
+```
+
+Warn when fewer than 30 days remain and treat fewer than 7 days as critical. Enable retention, extend the disk, or reduce the window before then. Worker readiness `last_completed_at` for `usage-rollup` reads the newest outbox `materialized_at`; it can disappear if there is no traffic for the whole window, while `ghcp_usage_materialization_last_success_timestamp` keeps its last value.
+
 ## Operations Workflows
 
 ### Account Onboarding, Grouping, and Offboarding
@@ -418,6 +456,7 @@ stateDiagram-v2
   [*] --> pending
   pending --> active: import valid credential
   active --> degraded: elevated risk or short failures
+  active --> quarantined: risk crosses the quarantine threshold in one step
   active --> revoked: admin offboarding
   degraded --> active: successful upstream re-admission probe
   degraded --> recovery: create recovery task
@@ -524,7 +563,10 @@ Offboarding
 
 1. First move the account to `quarantined` or `revoked` to stop new routing.
 2. Clear pool memberships and sticky affinity so it is not selected again.
-3. For full deletion, use `DELETE /admin/accounts/{id}` to cascade credentials, pool memberships, and affinity records.
+3. For full deletion, use `DELETE /admin/accounts/{id}`. Deletion is a retirement: the row is kept with `deleted_at` set and `status='revoked'` so historical `provider_attempts`, usage, and audit records keep their identity and readable name, while credentials (including ciphertext), pool memberships, seat links, recovery tasks, bindings, and model-capability rows are removed in one transaction. Retired accounts disappear from lists, details, and routing; a second `DELETE` returns `404`.
+   - `DELETE /admin/client-profiles/{id}` retires a client the same way: it is disabled, its bindings and stored key are cleared, and `api_key_hash` becomes the tombstone `retired:<id>`, so the old key stops authenticating immediately and the same key can be issued again.
+   - `DELETE /admin/pools/{id}` retires a pool only when it has no live member accounts and no live clients, and returns `409` otherwise; remove the members and move or retire the clients first.
+   - Rows are not physically purged in this release, and Redis-side cleanup follows the existing delete path.
 4. For temporary removal, use `quarantined` and restore to `active` after recovery.
 
 Recovery task flow:
@@ -644,7 +686,7 @@ Trace one minimal case through client/version → source format → exposed/upst
 1. Check whether `ghcp-org-sync-worker` is alive and ready.
 2. Check `/admin/github/orgs/{id}/sync-requests` for a pending request, lease retry, or last error.
 3. Check whether `copilot_metrics_sync_enabled` is enabled for scheduled work and whether `GITHUB_TOKEN_FILE` is mounted in the sync Worker.
-4. Check the usage-report metadata request and every signed report download; an invalid or partial report is retried without replacing the latest snapshot.
+4. Check the usage-report metadata request and every signed report download; an invalid or partial report is retried without replacing the latest snapshot. Signed download URLs are never written to `last_error` or logs; a blocked download host is reported as a policy error, and `ORG_SYNC_REPORT_HOSTS` can allow an additional report host.
 5. Check PostgreSQL request claims, snapshot upserts, and maintenance lease errors.
 
 Metrics sync path:
@@ -671,4 +713,4 @@ flowchart TD
 - For binary rollback, select the complete prior release and its immutable image digests. Check schema compatibility first: an older image is not automatically safe against a newer database, and the migration runner is not a general downgrade tool.
 - Drain requests and stop incompatible writers before switching versions. If database restoration is required, restore a consistent backup and its matching configuration/master key rather than copying live data; see [cold backup and restore](runbooks/azure-vm-operations.zh-TW.md).
 - Verify build identity, schema, readiness, request success rate, routing distribution, and account status after recovery. Preserve an audit trail of the operator action.
-- Every recovery or removal operation should leave an audit trail.
+- Every recovery or removal operation should leave an audit trail. Admin writes that only touch PostgreSQL (account, pool, and membership changes, retirement, organization creation, direct setting updates, and manual organization sync enqueues) commit their audit record in the same transaction, so a failed audit write rolls the change back. Releasing a user or session binding also clears Redis: the release commits with a `*_binding.release_requested` intent carrying `operation_id = release:<binding id>`, followed by `*_binding.released` on success or `*_binding.release_cleanup_failed` when Redis cleanup fails (the API returns `503` and a retry completes the cleanup). An intent without a matching outcome marks an interrupted release to re-check.

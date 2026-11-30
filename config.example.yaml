@@ -83,6 +83,8 @@ maintenance:
   daily_retention_months: 13
   # Number of future raw-ledger daily partitions created by Worker.
   partition_ahead_days: 7
+  # Opt-in provider attempt pruning; 0 keeps rows, otherwise 7-3650 days.
+  provider_attempt_retention_days: 0
 
 logging:
   # debug, info, warn, or error.

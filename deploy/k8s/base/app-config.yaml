@@ -52,6 +52,7 @@ maintenance:
   raw_retention_days: 7
   hourly_retention_days: 90
   daily_retention_months: 13
+  provider_attempt_retention_days: 0
   partition_ahead_days: 7
 
 logging:

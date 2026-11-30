@@ -3,10 +3,6 @@ kind: Kustomization
 namespace: ghcp-staging
 resources:
   - ../../../migration
-images:
-  - name: registry.invalid/ghcp-pool-proxy/migration
-    newName: pczhao1210/ghcp-pool-proxy
-    newTag: migration-latest
 labels:
   - pairs:
       app.kubernetes.io/environment: staging

@@ -94,9 +94,9 @@ deploy/deploy.sh stop
 deploy/deploy.sh start
 ```
 
-发布更新流程：更新发布文件、检查随包 migration、备份 PostgreSQL，再运行 `deploy/deploy.sh start`。`~/ghcp_proxy` 下已有的 `.env` 和 `config.yaml` 会被保留。
+发布更新流程：更新发布文件、检查随包 migration、备份 PostgreSQL，再运行 `deploy/deploy.sh start`。若本次发布变更 schema，`start` 会在旧 Gateway/Admin/Worker 仍在运行时拒绝迁移：请先排空请求并运行 `deploy/deploy.sh stop`（见[发布与迁移](docs/operations.zh.md#发布与迁移)）。`~/ghcp_proxy` 下已有的 `.env` 和 `config.yaml` 会被保留；若 PostgreSQL 数据已存在而 `.env` 缺失或不完整，`start` 绝不会生成新密钥。
 
-Reset 会永久删除 PostgreSQL 和 Redis 运行数据；若 `docker compose down` 无法停止服务，reset 会直接中止且不会删除任何数据目录：
+Reset 会永久删除 PostgreSQL 和 Redis 运行数据；若 `docker compose down` 无法停止服务，或无法证明数据目录归属（`.env` 缺失、目录相同或嵌套、缺少由 `start` 写入的 `.ghcp-pool-proxy-data` 标记；旧版安装先运行一次 `start`），reset 会直接中止且不会删除任何数据目录：
 
 ```bash
 GHCP_RESET_CONFIRM=reset deploy/deploy.sh reset
